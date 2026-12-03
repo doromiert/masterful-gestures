@@ -233,6 +233,8 @@ class GestureBridge:
         self.dropped = False
         self.motion_reports = 0
         self.predicted_reports = 0
+        self.control_generation = 0
+        self.preference_lock = asyncio.Lock()
 
         self.vmouse = make_passthrough(mouse_dev)
         log.info(f"passthrough mouse: {self.vmouse.device.path}")
@@ -275,9 +277,13 @@ class GestureBridge:
                 rate = "off" if command == "off" else prediction_rate(request.get("rate", "auto"))
                 self._settle()
                 self.rate = rate
+                self.control_generation += 1
+                generation = self.control_generation
                 if rate == "auto":
                     await self.update_refresh()
-                await asyncio.to_thread(save_rate, rate)
+                async with self.preference_lock:
+                    if generation == self.control_generation:
+                        await asyncio.to_thread(save_rate, rate)
             response = self.status()
         except (ValueError, TypeError, KeyError, OSError, asyncio.TimeoutError) as error:
             response = {"error": str(error)}

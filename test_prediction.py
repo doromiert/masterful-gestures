@@ -124,6 +124,37 @@ class PredictionTests(unittest.TestCase):
 
 
 class ControlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_off_during_refresh_cannot_persist_a_stale_on_request(self):
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, XDG_CONFIG_HOME=td):
+            g = bridge()
+            waiting = asyncio.Event()
+            finish = asyncio.Event()
+
+            async def refresh():
+                waiting.set()
+                await finish.wait()
+
+            async def request(socket, command, rate):
+                reader, writer = await asyncio.open_unix_connection(socket)
+                writer.write((json.dumps({"command": command, "rate": rate}) + "\n").encode())
+                await writer.drain()
+                response = json.loads(await reader.readline())
+                writer.close()
+                await writer.wait_closed()
+                return response
+
+            socket = str(Path(td) / "control.sock")
+            with patch.object(g, "update_refresh", side_effect=refresh):
+                async with await asyncio.start_unix_server(g.control, path=socket):
+                    on = asyncio.create_task(request(socket, "on", "auto"))
+                    await waiting.wait()
+                    off = await request(socket, "off", "off")
+                    self.assertEqual("off", off["mode"])
+                    finish.set()
+                    await on
+            self.assertEqual("off", g.rate)
+            self.assertEqual("off", json.loads(b.settings_path().read_text())["rate"])
+
     async def test_auto_refresh_changes_do_not_block_motion(self):
         g = bridge("auto")
         def delayed_refresh():
