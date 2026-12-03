@@ -220,6 +220,23 @@ class PredictionTests(unittest.TestCase):
 
 
 class ControlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_context_worker_retries_when_session_bus_starts_later(self):
+        g = bridge(240)
+        g.set_pointer_context(None)
+        def available(deliver, stopped):
+            deliver((240, False))
+            stopped.wait()
+        with patch.object(b, "watch_pointer_context", side_effect=[OSError("bus not started"), available]) as worker:
+            task = asyncio.create_task(g.pointer_context_loop())
+            try:
+                async with asyncio.timeout(2):
+                    while not g.resampling:
+                        await asyncio.sleep(.01)
+                self.assertEqual(2, worker.call_count)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     async def test_off_during_refresh_cannot_persist_a_stale_on_request(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, XDG_CONFIG_HOME=td):
             g = bridge()

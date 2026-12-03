@@ -138,6 +138,10 @@ def watch_pointer_context(deliver, stopped, address=None):
             if stopped.is_set():
                 main_loop.quit()
                 return GLib.SOURCE_REMOVE
+            if connection.is_closed():
+                deliver(None)
+                main_loop.quit()
+                return GLib.SOURCE_REMOVE
             try:
                 result = connection.call_sync(
                     "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
@@ -337,7 +341,13 @@ class GestureBridge:
             if not stopped.is_set():
                 loop.call_soon_threadsafe(self.set_pointer_context, state)
         try:
-            await asyncio.to_thread(watch_pointer_context, deliver, stopped)
+            while True:
+                try:
+                    await asyncio.to_thread(watch_pointer_context, deliver, stopped)
+                except Exception as error:
+                    log.debug("pointer context unavailable: %s", error)
+                self.set_pointer_context(None)
+                await asyncio.sleep(1)
         finally:
             stopped.set()
 
