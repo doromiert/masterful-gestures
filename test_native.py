@@ -91,19 +91,24 @@ async def check(root):
                     deadline += .008
                 await asyncio.sleep(.04)
                 phases[mode] = len(observed) - start
+                if mode == "on":
+                    sample_times = [t for t, _ in observed[start:]]
+                    gaps = [(right - left) * 1000 for left, right in zip(sample_times, sample_times[1:])]
                 assert observed[-1][1] == position, "speculative counts did not settle"
             status = await control("status")
             await control("off")
-            first_seen = {}
-            for timestamp, position in observed:
-                first_seen.setdefault(position, timestamp)
-            latency = [(first_seen[position] - timestamp) * 1000 for timestamp, position in sent if position in first_seen]
+            latency = [(next(t for t, actual in observed if actual >= position) - timestamp) * 1000 for timestamp, position in sent]
             assert phases["off"] == 80, phases
-            assert phases["on"] > 140, phases
+            assert 140 < phases["on"] < 165, phases
             assert len(latency) == len(sent)
+            assert statistics.median(gaps) > 3.5, gaps
+            assert sum(gap < 2 for gap in gaps) <= 1, gaps
             assert max(heartbeat) < .4
             return {"reports": phases, "physical_to_virtual_ms_median": statistics.median(latency),
                     "physical_to_virtual_ms_max": max(latency), "heartbeat_gap_ms_max": max(heartbeat) * 1000,
+                    "passthrough_ms_median": statistics.median(latency[:80]),
+                    "resampled_wait_ms_median": statistics.median(latency[80:]),
+                    "resampled_gap_ms_median": statistics.median(gaps), "sub_2ms_gaps": sum(gap < 2 for gap in gaps),
                     "settled_distance": observed[-1][1], "expected_distance": position,
                     "source_hz_estimate": status["source_hz"], "status": status}
         finally:

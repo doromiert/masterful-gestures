@@ -38,7 +38,7 @@ def prediction_rate(value):
 
 
 class MotionPredictor:
-    """Forward samples immediately; keep speculative displacement bounded and repay it."""
+    """Resample measured positions with a bounded speculative displacement."""
 
     def __init__(self):
         self.actual = [0, 0]
@@ -55,7 +55,7 @@ class MotionPredictor:
         self.emitted = rounded
         return delta
 
-    def sample(self, dx, dy, timestamp):
+    def sample(self, dx, dy, timestamp, forward=True):
         self.actual[0] += dx
         self.actual[1] += dy
         dt = timestamp - self.last_time if self.last_time is not None else 0
@@ -74,23 +74,26 @@ class MotionPredictor:
             self.velocity = [0.0, 0.0]
             self.previous_velocity = None
         self.last_time = timestamp
-        return self._emit(self.actual)
+        return self._emit(self.actual) if forward else (0, 0)
 
     def tick(self, timestamp):
-        if self.last_time is None or not self.stable:
+        if self.last_time is None:
             return (0, 0)
         age = timestamp - self.last_time
         if age >= 1.25 * self.period:
-            self.stable = False
-            self.previous_velocity = None
-            return self._emit(self.actual)
+            return self.settle()
+        if not self.stable:
+            return self.flush()
         if age < 0:
             return (0, 0)
         horizon = min(age, 0.5 * self.period)
         return self._emit([self.actual[i] + self.velocity[i] * horizon for i in range(2)])
 
+    def flush(self):
+        return self._emit(self.actual)
+
     def settle(self):
-        delta = self._emit(self.actual)
+        delta = self.flush()
         self.stable = False
         self.previous_velocity = None
         self.last_time = None
@@ -232,7 +235,8 @@ class GestureBridge:
         self.buttons = set()
         self.dropped = False
         self.motion_reports = 0
-        self.predicted_reports = 0
+        self.resampled_reports = 0
+        self.prediction_wake = asyncio.Event()
         self.control_generation = 0
         self.preference_lock = asyncio.Lock()
 
@@ -259,10 +263,16 @@ class GestureBridge:
     def effective_rate(self):
         return self.refresh if self.rate == "auto" else 0.0 if self.rate == "off" else float(self.rate)
 
+    @property
+    def resampling(self):
+        # Do not downsample a mouse already reporting faster than the target.
+        return self.effective_rate > 1.05 / self.predictor.period
+
     def status(self):
         return {"mode": self.rate, "effective_hz": self.effective_rate,
+                "resampling": self.resampling,
                 "source_hz": round(1 / self.predictor.period, 1) if self.motion_reports > 2 else None,
-                "motion_reports": self.motion_reports, "predicted_reports": self.predicted_reports}
+                "motion_reports": self.motion_reports, "resampled_reports": self.resampled_reports}
 
     async def control(self, reader, writer):
         try:
@@ -277,6 +287,7 @@ class GestureBridge:
                 rate = "off" if command == "off" else prediction_rate(request.get("rate", "auto"))
                 self._settle()
                 self.rate = rate
+                self.prediction_wake.set()
                 self.control_generation += 1
                 generation = self.control_generation
                 if rate == "auto":
@@ -298,7 +309,12 @@ class GestureBridge:
         try:
             refresh = await asyncio.to_thread(display_refresh_rate)
             if 24 <= refresh <= 2000:
+                changed = abs(refresh - self.refresh) > .01
                 self.refresh = refresh
+                if not self.resampling:
+                    self._settle()
+                if changed:
+                    self.prediction_wake.set()
         except Exception as error:
             log.debug("display refresh unavailable: %s", error)
 
@@ -313,16 +329,22 @@ class GestureBridge:
         deadline = loop.time()
         while True:
             hz = self.effective_rate
-            interval = 1 / hz if hz else 0.010
+            if not self.resampling or self.predictor.last_time is None:
+                self.prediction_wake.clear()
+                await self.prediction_wake.wait()
+                deadline = loop.time()
+                continue
+            interval = 1 / hz
             deadline = max(deadline + interval, loop.time())
             await asyncio.sleep(max(0, deadline - loop.time()))
-            if hz and not self.holding:
+            if self.resampling and not self.holding:
                 if self._motion(self.predictor.tick(loop.time())):
-                    self.predicted_reports += 1
+                    self.resampled_reports += 1
 
     def packet(self, events, timestamp):
         dx = dy = 0
         saw_motion = False
+        has_button = any(ev.type == e.EV_KEY and ev.code != self.trigger for ev in events)
         output = False
         for ev in events:
             if ev.type == e.EV_KEY and ev.code == self.trigger:
@@ -355,11 +377,22 @@ class GestureBridge:
                 self._handle_movement(dx, dy)
             else:
                 self.motion_reports += 1
-                delta = self.predictor.sample(dx, dy, timestamp)
+                self.predictor.sample(dx, dy, timestamp, forward=False)
+                delta = self.predictor.flush() if not self.resampling or has_button else (0, 0)
+                if has_button:
+                    self.predictor.settle()
+                if self.resampling:
+                    self.prediction_wake.set()
                 for code, value in zip((e.REL_X, e.REL_Y), delta):
                     if value:
                         self.vmouse.write(e.EV_REL, code, value)
                         output = True
+        elif has_button and self.resampling and not self.holding:
+            # A click must use the latest measured position, not wait for a tick.
+            for code, value in zip((e.REL_X, e.REL_Y), self.predictor.settle()):
+                if value:
+                    self.vmouse.write(e.EV_REL, code, value)
+                    output = True
         if output:
             self.vmouse.syn()
 

@@ -14,18 +14,22 @@ mouse-predict off
 Prediction starts off until enabled. The last choice persists in the user's
 private XDG configuration. Automatic mode follows display refresh changes every
 two seconds; on mixed-refresh systems it uses the highest active refresh, not
-pointer location or variable-refresh frame timing. Real reports still pass
-immediately, so the resulting event count is not exactly the prediction timer
-rate. Buttons and high-resolution scrolling are forwarded without waiting for
-the timer. The gesture button suspends and settles prediction during swipes.
+pointer location or variable-refresh frame timing. Motion is emitted on one
+fixed-rate timer, rather than interleaving physical reports with predictions.
+That bounds motion waiting to one output interval (about4.2ms at240Hz). A mouse
+already reporting faster than the target passes through without waiting.
+Buttons and high-resolution scrolling are forwarded immediately; button packets
+flush pending motion to preserve click position and responsiveness. The gesture
+button suspends and settles prediction during swipes.
 
 The estimator waits for consistent movement, predicts at most half a measured
-report interval ahead, and compensates those speculative counts on the next
-real report. After a stop it settles to the measured position within about
+report interval ahead, and corrects those speculative counts on subsequent
+output ticks. After a stop it settles to the measured position within about
 1.25 report intervals plus one timer interval. Sudden stops or turns can still
 show a small correction: predictions cannot recover unmeasured sensor motion.
-This adds no frame of interpolation buffering and does not change the sensor's
-actual report rate. Camera feel needs human acceptance in the target game.
+This does not change the sensor's actual report rate. Camera and cursor feel
+need human acceptance; the earlier interleaved implementation caused a desktop
+cursor ghost/trail reported by the user despite passing distance/error tests.
 
 The existing service owns the physical device once, including while prediction
 is off. Loss of input synchronization queries button state again. Signals cancel

@@ -37,6 +37,26 @@ def event(typ, code, value):
 
 
 class PredictionTests(unittest.TestCase):
+    def test_motion_uses_only_ticks_and_click_flushes_pending_position(self):
+        g = bridge(240)
+        g.packet([event(e.EV_REL, e.REL_X, 12)], 1)
+        self.assertEqual([], g.vmouse.events)
+        g._motion(g.predictor.tick(1.004))
+        self.assertIn((e.EV_REL, e.REL_X, 12), g.vmouse.events)
+        g.vmouse.events.clear()
+        g.packet([event(e.EV_REL, e.REL_X, 12)], 1.008)
+        self.assertEqual([], g.vmouse.events)
+        g.packet([event(e.EV_KEY, e.BTN_LEFT, 1)], 1.009)
+        self.assertIn((e.EV_REL, e.REL_X, 12), g.vmouse.events)
+        self.assertIn((e.EV_KEY, e.BTN_LEFT, 1), g.vmouse.events)
+        self.assertEqual((0, 0), g.predictor.tick(1.012))
+
+    def test_faster_source_is_not_downsampled(self):
+        g = bridge(60)
+        g.packet([event(e.EV_REL, e.REL_X, 12)], 1)
+        self.assertFalse(g.resampling)
+        self.assertIn((e.EV_REL, e.REL_X, 12), g.vmouse.events)
+
     def test_constant_speed_reduces_frame_error_across_display_rates(self):
         for hz in [60, 144, 240, 360]:
             p = b.MotionPredictor()
@@ -48,7 +68,7 @@ class PredictionTests(unittest.TestCase):
                 t = frame / hz
                 while sample * .008 <= t:
                     real = round(sample * .008 * 6000)
-                    emitted += p.sample(real - previous, 0, sample * .008)[0]
+                    emitted += p.sample(real - previous, 0, sample * .008, forward=False)[0]
                     previous = real
                     sample += 1
                 emitted += p.tick(t)[0]
