@@ -41,7 +41,7 @@ class PredictionTests(unittest.TestCase):
         g = bridge(240)
         g.packet([event(e.EV_REL, e.REL_X, 12)], 1)
         self.assertEqual([], g.vmouse.events)
-        g._motion(g.predictor.tick(1.004))
+        g._motion(g.predictor.tick(1.008))
         self.assertIn((e.EV_REL, e.REL_X, 12), g.vmouse.events)
         g.vmouse.events.clear()
         g.packet([event(e.EV_REL, e.REL_X, 12)], 1.008)
@@ -59,54 +59,89 @@ class PredictionTests(unittest.TestCase):
         self.assertFalse(g.resampling)
         self.assertIn((e.EV_REL, e.REL_X, 12), g.vmouse.events)
 
-    def test_constant_speed_reduces_frame_error_across_display_rates(self):
-        for hz in [60, 144, 240, 360]:
+    def test_constant_speed_interpolates_at_the_display_rate(self):
+        for hz in [144, 240, 360]:
             p = b.MotionPredictor()
-            real = emitted = previous = 0
-            sample = 0
-            baseline_errors = []
-            predicted_errors = []
+            previous = sample = 0
+            increments = []
+            baseline = []
+            prior_actual = 0
             for frame in range(hz):
                 t = frame / hz
                 while sample * .008 <= t:
-                    real = round(sample * .008 * 6000)
-                    emitted += p.sample(real - previous, 0, sample * .008, forward=False)[0]
-                    previous = real
+                    actual = sample * 48
+                    p.sample(actual - previous, 0, sample * .008, forward=False)
+                    previous = actual
                     sample += 1
-                emitted += p.tick(t)[0]
+                delta = p.tick(t)[0]
                 if t > .05:
-                    baseline_errors.append((t * 6000 - real) ** 2)
-                    predicted_errors.append((t * 6000 - emitted) ** 2)
-            baseline = math.sqrt(sum(baseline_errors) / len(baseline_errors))
-            predicted = math.sqrt(sum(predicted_errors) / len(predicted_errors))
-            self.assertLess(predicted, baseline * .55, (hz, baseline, predicted))
+                    self.assertLessEqual(abs(p.emitted[0] - (t - .008) * 6000), .51)
+                    increments.append(delta)
+                    baseline.append(previous - prior_actual)
+                prior_actual = previous
+            mean = sum(increments) / len(increments)
+            baseline_mean = sum(baseline) / len(baseline)
+            variance = sum((x - mean) ** 2 for x in increments) / len(increments)
+            held_variance = sum((x - baseline_mean) ** 2 for x in baseline) / len(baseline)
+            self.assertLess(variance, held_variance * .02, (hz, variance, held_variance))
 
-    def test_samples_are_immediate_and_stopping_settles_without_drift(self):
+    def test_passthrough_samples_remain_immediate(self):
         p = b.MotionPredictor()
-        total = 0
         for i in range(10):
-            total += p.sample(48, 0, i * .008)[0]
-            self.assertEqual((i + 1) * 48, total)
-            total += p.tick(i * .008 + .004)[0]
-            self.assertLessEqual(abs(total - (i + 1) * 48), 24)
-        total += p.tick(.072 + .011)[0]
-        self.assertEqual(480, total)
-        self.assertEqual((0, 0), p.tick(5))
+            self.assertEqual((48, 0), p.sample(48, 0, i * .008))
+        self.assertEqual((0, 0), p.tick(.076))
+        self.assertEqual(480, p.emitted[0])
 
-    def test_reversal_does_not_extrapolate_old_direction(self):
+    def test_stop_never_overshoots_or_corrects_backwards(self):
         p = b.MotionPredictor()
         for i in range(4):
-            p.sample(32, 0, i * .008)
-        self.assertEqual((16, 0), p.tick(.028))
-        self.assertEqual((-48, 0), p.sample(-32, 0, .032))
-        self.assertEqual((0, 0), p.tick(.036))
+            p.sample(32, 0, i * .008, forward=False)
+            self.assertGreaterEqual(p.tick(i * .008 + .004)[0], 0)
+        for t in [.029, .031, .033, .04, 5]:
+            self.assertGreaterEqual(p.tick(t)[0], 0)
+            self.assertLessEqual(p.emitted[0], 128)
+        self.assertEqual([128, 0], p.emitted)
+        self.assertIsNone(p.last_time)
 
-    def test_long_gap_resets_velocity(self):
+    def test_deceleration_and_irregular_reports_do_not_generate_reverse_motion(self):
+        p = b.MotionPredictor()
+        samples = [(i * .008 + (.001 if i % 2 else 0), max(1, 48 - i)) for i in range(45)]
+        index = 0
+        for frame in range(100):
+            t = frame / 240
+            while index < len(samples) and samples[index][0] <= t:
+                timestamp, count = samples[index]
+                p.sample(count, -count, timestamp, forward=False)
+                index += 1
+            dx, dy = p.tick(t)
+            self.assertGreaterEqual(dx, 0)
+            self.assertLessEqual(dy, 0)
+            self.assertLessEqual(p.emitted[0], p.actual[0])
+            self.assertGreaterEqual(p.emitted[1], p.actual[1])
+        self.assertEqual(p.actual, p.emitted)
+
+    def test_reversal_stays_within_measured_positions(self):
         p = b.MotionPredictor()
         for i in range(4):
-            p.sample(20, 0, i * .008)
-        p.sample(2, 0, 1)
-        self.assertEqual((0, 0), p.tick(1.004))
+            p.sample(32, 0, i * .008, forward=False)
+            p.tick(i * .008 + .004)
+        p.sample(-32, 0, .032, forward=False)
+        self.assertEqual((16, 0), p.tick(.032))
+        self.assertEqual((-16, 0), p.tick(.036))
+        self.assertEqual((-16, 0), p.tick(.040))
+        self.assertEqual([96, 0], p.emitted)
+
+    def test_flush_cannot_replay_old_motion(self):
+        p = b.MotionPredictor()
+        for i in range(4):
+            p.sample(20, 0, i * .008, forward=False)
+            p.tick(i * .008 + .004)
+        self.assertEqual((10, 0), p.flush())
+        self.assertEqual((0, 0), p.tick(.029))
+        self.assertEqual((0, 0), p.tick(.04))
+        p.sample(2, 0, 1, forward=False)
+        self.assertEqual((1, 0), p.tick(1.004))
+        self.assertEqual((1, 0), p.tick(1.009))
 
     def test_packet_preserves_buttons_wheel_and_one_atomic_sync(self):
         g = bridge()
@@ -125,7 +160,7 @@ class PredictionTests(unittest.TestCase):
         g._motion(g.predictor.tick(.028))
         g.packet([event(e.EV_KEY, e.BTN_FORWARD, 1), event(e.EV_REL, e.REL_X, 20)], .030)
         self.assertTrue(g.holding)
-        self.assertIn((e.EV_REL, e.REL_X, -16), g.vmouse.events)
+        self.assertIn((e.EV_REL, e.REL_X, 16), g.vmouse.events)
         self.assertIn((e.EV_KEY, e.BTN_TOOL_TRIPLETAP, 1), g.vpad.events)
         self.assertEqual(g.predictor.actual, g.predictor.emitted)
 

@@ -14,7 +14,7 @@ in symlinkJoin {
   paths = [ (command "gesture-bridge" "") (command "mouse-predict" "--control") ];
   passthru.testPython = pythonEnv;
   meta = {
-    description = "Mouse gestures and bounded predictive relative motion";
+    description = "Mouse gestures and measured relative-motion interpolation";
     mainProgram = "mouse-predict";
     platforms = lib.platforms.linux;
   };

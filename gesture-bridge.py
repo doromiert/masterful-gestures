@@ -6,6 +6,7 @@ gesture-bridge: hold a mouse button + move → 3-finger touchpad swipe.
 import argparse
 import asyncio
 import contextlib
+from collections import deque
 import fcntl
 import json
 import logging
@@ -38,16 +39,15 @@ def prediction_rate(value):
 
 
 class MotionPredictor:
-    """Resample measured positions with a bounded speculative displacement."""
+    """Interpolate measured positions one source interval behind, never ahead."""
 
     def __init__(self):
         self.actual = [0, 0]
         self.emitted = [0, 0]
-        self.velocity = [0.0, 0.0]
-        self.previous_velocity = None
         self.last_time = None
         self.period = 0.008
-        self.stable = False
+        self.samples = deque(maxlen=128)
+        self.playhead = float("-inf")
 
     def _emit(self, target):
         rounded = [round(x) for x in target]
@@ -56,46 +56,40 @@ class MotionPredictor:
         return delta
 
     def sample(self, dx, dy, timestamp, forward=True):
+        previous = self.actual.copy()
         self.actual[0] += dx
         self.actual[1] += dy
         dt = timestamp - self.last_time if self.last_time is not None else 0
-        self.stable = False
         if 0.0005 <= dt <= 0.030:
             self.period = 0.8 * self.period + 0.2 * dt
-            velocity = [dx / dt, dy / dt]
-            if self.previous_velocity is not None:
-                old_speed = math.hypot(*self.previous_velocity)
-                speed = math.hypot(*velocity)
-                dot = sum(a * b for a, b in zip(velocity, self.previous_velocity))
-                self.stable = old_speed > 0 and 0.5 * old_speed <= speed <= 2 * old_speed and dot >= 0.75 * speed * old_speed
-            self.velocity = velocity
-            self.previous_velocity = velocity
-        else:
-            self.velocity = [0.0, 0.0]
-            self.previous_velocity = None
+        if not self.samples:
+            self.samples.append((timestamp - self.period, previous))
+        self.samples.append((timestamp, self.actual.copy()))
         self.last_time = timestamp
-        return self._emit(self.actual) if forward else (0, 0)
+        return self.flush() if forward else (0, 0)
 
     def tick(self, timestamp):
         if self.last_time is None:
             return (0, 0)
-        age = timestamp - self.last_time
-        if age >= 1.25 * self.period:
+        # A changing source-rate estimate must not move playback backwards.
+        self.playhead = max(self.playhead, timestamp - self.period)
+        if self.playhead >= self.last_time:
             return self.settle()
-        if not self.stable:
-            return self.flush()
-        if age < 0:
+        while len(self.samples) > 1 and self.samples[1][0] <= self.playhead:
+            self.samples.popleft()
+        if len(self.samples) < 2:
             return (0, 0)
-        horizon = min(age, 0.5 * self.period)
-        return self._emit([self.actual[i] + self.velocity[i] * horizon for i in range(2)])
+        (start, left), (end, right) = self.samples[0], self.samples[1]
+        fraction = max(0.0, min(1.0, (self.playhead - start) / (end - start))) if end > start else 1.0
+        return self._emit([left[i] + (right[i] - left[i]) * fraction for i in range(2)])
 
     def flush(self):
+        self.samples.clear()
+        self.playhead = float("-inf")
         return self._emit(self.actual)
 
     def settle(self):
         delta = self.flush()
-        self.stable = False
-        self.previous_velocity = None
         self.last_time = None
         return delta
 
@@ -271,6 +265,7 @@ class GestureBridge:
     def status(self):
         return {"mode": self.rate, "effective_hz": self.effective_rate,
                 "resampling": self.resampling,
+                "algorithm": "measured-interpolation", "buffer_ms": round(self.predictor.period * 1000, 2) if self.resampling else 0,
                 "source_hz": round(1 / self.predictor.period, 1) if self.motion_reports > 2 else None,
                 "motion_reports": self.motion_reports, "resampled_reports": self.resampled_reports}
 

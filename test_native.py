@@ -91,6 +91,9 @@ async def check(root):
                     deadline += .008
                 await asyncio.sleep(.04)
                 phases[mode] = len(observed) - start
+                positions = [p for _, p in observed[start:]]
+                assert positions == sorted(positions), "generated a backwards correction during forward motion or stop"
+                assert max(positions) == position, "overshot measured final position"
                 if mode == "on":
                     sample_times = [t for t, _ in observed[start:]]
                     gaps = [(right - left) * 1000 for left, right in zip(sample_times, sample_times[1:])]
@@ -103,6 +106,7 @@ async def check(root):
             assert len(latency) == len(sent)
             assert statistics.median(gaps) > 3.5, gaps
             assert sum(gap < 2 for gap in gaps) <= 1, gaps
+            assert max(latency[80:]) < 30, latency[80:]
             assert max(heartbeat) < .4
             return {"reports": phases, "physical_to_virtual_ms_median": statistics.median(latency),
                     "physical_to_virtual_ms_max": max(latency), "heartbeat_gap_ms_max": max(heartbeat) * 1000,
