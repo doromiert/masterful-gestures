@@ -49,6 +49,8 @@ class PredictionTests(unittest.TestCase):
         g.packet([event(e.EV_KEY, e.BTN_LEFT, 1)], 1.009)
         self.assertIn((e.EV_REL, e.REL_X, 12), g.vmouse.events)
         self.assertIn((e.EV_KEY, e.BTN_LEFT, 1), g.vmouse.events)
+        self.assertLess(g.vmouse.events.index((e.EV_REL, e.REL_X, 12)),
+                        g.vmouse.events.index((e.EV_KEY, e.BTN_LEFT, 1)))
         self.assertEqual((0, 0), g.predictor.tick(1.012))
 
     def test_faster_source_is_not_downsampled(self):

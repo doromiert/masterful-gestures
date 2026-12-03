@@ -346,6 +346,7 @@ class GestureBridge:
         saw_motion = False
         has_button = any(ev.type == e.EV_KEY and ev.code != self.trigger for ev in events)
         output = False
+        forwarded = []
         for ev in events:
             if ev.type == e.EV_KEY and ev.code == self.trigger:
                 self._settle()
@@ -370,7 +371,7 @@ class GestureBridge:
                     self.buttons.add(ev.code)
                 else:
                     self.buttons.discard(ev.code)
-            self.vmouse.write(ev.type, ev.code, ev.value)
+            forwarded.append(ev)
             output = True
         if saw_motion:
             if self.holding:
@@ -393,6 +394,9 @@ class GestureBridge:
                 if value:
                     self.vmouse.write(e.EV_REL, code, value)
                     output = True
+        # Flush position before a button so consumers click at the new location.
+        for ev in forwarded:
+            self.vmouse.write(ev.type, ev.code, ev.value)
         if output:
             self.vmouse.syn()
 
