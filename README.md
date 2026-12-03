@@ -16,6 +16,22 @@ private XDG configuration. Automatic mode follows display refresh changes every
 two seconds; on mixed-refresh systems it uses the highest active refresh, not
 pointer location or variable-refresh frame timing. Motion is emitted on one
 fixed-rate timer, rather than interleaving physical reports with predictions.
+Interpolation is allowed only while the pointer is on a display at least as
+fast as the selected timer (the highest active refresh in automatic mode) and
+Mutter reports no active client pointer lock or confinement. On a240Hz+120Hz
+setup it therefore runs only on the240Hz display. Entering a game capture or
+crossing to the slower monitor flushes pending measured movement, then forwards
+original input immediately. Releasing capture or returning restores smoothing.
+The setting stays enabled while temporarily bypassed.
+
+This needs the read-only `GetPointerContext` / `PointerContextChanged` interface
+from ZenOS Mutter50.4. Missing, invalid or stale compositor state bypasses all
+buffering. After upgrading Mutter, one GNOME relog is required; until then the
+comparison window shows it is waiting for compositor support. No app-name or
+fullscreen heuristic is used. Notifications dispatch in a worker thread; all
+input/control processing stays responsive. The comparison window is available
+as `mouse-control.py` and reports active, captured and other-monitor states.
+
 A mouse already reporting faster than the target passes through without waiting.
 Buttons and high-resolution scrolling are forwarded immediately; button packets
 flush pending motion to preserve click position and responsiveness. The gesture
@@ -49,6 +65,7 @@ Tests:
 ```sh
 python3 -m unittest -v test_prediction.py
 MASTERFUL_NATIVE_TEST=1 python3 test_native.py
+MASTERFUL_CONTEXT_TEST=1 dbus-run-session -- python3 test_context.py
 ```
 
 The tests cover interpolation smoothness at several display rates, count conservation,

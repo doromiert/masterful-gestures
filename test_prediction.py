@@ -29,7 +29,9 @@ class Sink:
 
 def bridge(rate="off"):
     with patch.object(b, "make_passthrough", return_value=Sink()), patch.object(b, "make_touchpad", return_value=Sink()):
-        return b.GestureBridge(e.BTN_FORWARD, object(), 1, rate)
+        g = b.GestureBridge(e.BTN_FORWARD, object(), 1, rate)
+        g.set_pointer_context((239.99, False))
+        return g
 
 
 def event(typ, code, value):
@@ -37,6 +39,43 @@ def event(typ, code, value):
 
 
 class PredictionTests(unittest.TestCase):
+    def test_desktop_gate_switches_monitor_and_flushes_on_capture(self):
+        g = bridge(240)
+        self.assertTrue(g.resampling)
+        g.packet([event(e.EV_REL, e.REL_X, 24)], 1)
+        self.assertEqual([], g.vmouse.events)
+        g.set_pointer_context((120, False))
+        self.assertFalse(g.resampling)
+        self.assertEqual(g.predictor.actual, g.predictor.emitted)
+        g.vmouse.events.clear()
+        g.packet([event(e.EV_REL, e.REL_X, 12)], 1.008)
+        self.assertIn((e.EV_REL, e.REL_X, 12), g.vmouse.events)
+        g.set_pointer_context((239.99, False))
+        self.assertTrue(g.resampling)
+        g.packet([event(e.EV_REL, e.REL_X, 24)], 1.016)
+        g.set_pointer_context((239.99, True))
+        self.assertFalse(g.resampling)
+        self.assertEqual(g.predictor.actual, g.predictor.emitted)
+        g.vmouse.events.clear()
+        g.packet([event(e.EV_REL, e.REL_X, 9)], 1.024)
+        self.assertIn((e.EV_REL, e.REL_X, 9), g.vmouse.events)
+        self.assertEqual(0, g.status()['buffer_ms'])
+        g.set_pointer_context((239.99, False))
+        self.assertTrue(g.resampling)
+
+    def test_unknown_stale_or_invalid_compositor_state_bypasses(self):
+        g = bridge(240)
+        for state in [None, (float('nan'), False), (240, 1)]:
+            g.set_pointer_context(state)
+            self.assertFalse(g.resampling)
+            g.packet([event(e.EV_REL, e.REL_X, 7)], 1)
+            self.assertEqual(g.predictor.actual, g.predictor.emitted)
+        g.set_pointer_context((240, False))
+        g.context_seen -= 2
+        self.assertFalse(g.resampling)
+        g.packet([event(e.EV_REL, e.REL_X, 5)], 1.008)
+        self.assertEqual(g.predictor.actual, g.predictor.emitted)
+
     def test_motion_uses_only_ticks_and_click_flushes_pending_position(self):
         g = bridge(240)
         g.packet([event(e.EV_REL, e.REL_X, 12)], 1)

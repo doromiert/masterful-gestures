@@ -16,6 +16,7 @@ import signal
 import struct
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -112,6 +113,54 @@ def display_refresh_rate():
         return max(rates, default=0.0)
     finally:
         connection.close_sync(None)
+
+
+def watch_pointer_context(deliver, stopped, address=None):
+    """Keep compositor I/O and its GLib dispatch outside the input loop."""
+    from gi.repository import Gio, GLib
+    context = GLib.MainContext.new()
+    context.push_thread_default()
+    connection = None
+    try:
+        connection = Gio.DBusConnection.new_for_address_sync(
+            address or f"unix:path=/run/user/{os.getuid()}/bus",
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None, None,
+        )
+        def changed(_connection, _sender, _path, _interface, _signal, parameters):
+            deliver(parameters.unpack())
+        subscription = connection.signal_subscribe(
+            "org.gnome.Mutter.DisplayConfig", "org.gnome.Mutter.DisplayConfig", "PointerContextChanged",
+            "/org/gnome/Mutter/DisplayConfig", None, Gio.DBusSignalFlags.NONE, changed,
+        )
+        main_loop = GLib.MainLoop.new(context, False)
+        def poll(_data=None):
+            if stopped.is_set():
+                main_loop.quit()
+                return GLib.SOURCE_REMOVE
+            try:
+                result = connection.call_sync(
+                    "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+                    "org.gnome.Mutter.DisplayConfig", "GetPointerContext", None,
+                    GLib.VariantType.new("(db)"), Gio.DBusCallFlags.NONE, 150, None,
+                )
+                deliver(result.unpack())
+            except GLib.Error:
+                deliver(None)
+            return GLib.SOURCE_CONTINUE
+        timer = GLib.timeout_source_new(250)
+        timer.set_callback(poll)
+        timer.attach(context)
+        try:
+            poll()
+            main_loop.run()
+        finally:
+            timer.destroy()
+        connection.signal_unsubscribe(subscription)
+    finally:
+        if connection is not None:
+            connection.close_sync(None)
+        context.pop_thread_default()
 
 
 def settings_path():
@@ -224,6 +273,9 @@ class GestureBridge:
         self.accum_y = 0.0
         self.rate = rate
         self.refresh = 0.0
+        self.pointer_refresh = 0.0
+        self.pointer_captured = True
+        self.context_seen = 0.0
         self.predictor = MotionPredictor()
         self.control_socket = Path(control_socket)
         self.buttons = set()
@@ -260,12 +312,42 @@ class GestureBridge:
     @property
     def resampling(self):
         # Do not downsample a mouse already reporting faster than the target.
-        return self.effective_rate > 1.05 / self.predictor.period
+        return (time.monotonic() - self.context_seen < 1 and not self.pointer_captured
+                and self.pointer_refresh >= self.effective_rate - 1
+                and self.effective_rate > 1.05 / self.predictor.period)
+
+    def set_pointer_context(self, state):
+        if state is None:
+            self.context_seen = 0.0
+        else:
+            refresh, captured = state
+            if not isinstance(captured, bool) or not math.isfinite(refresh) or not 0 <= refresh <= 2000:
+                self.context_seen = 0.0
+            else:
+                self.pointer_refresh, self.pointer_captured = refresh, captured
+                self.context_seen = time.monotonic()
+        if not self.resampling:
+            self._settle()
+        self.prediction_wake.set()
+
+    async def pointer_context_loop(self):
+        loop = asyncio.get_running_loop()
+        stopped = threading.Event()
+        def deliver(state):
+            if not stopped.is_set():
+                loop.call_soon_threadsafe(self.set_pointer_context, state)
+        try:
+            await asyncio.to_thread(watch_pointer_context, deliver, stopped)
+        finally:
+            stopped.set()
 
     def status(self):
         return {"mode": self.rate, "effective_hz": self.effective_rate,
                 "resampling": self.resampling,
                 "algorithm": "measured-interpolation", "buffer_ms": round(self.predictor.period * 1000, 2) if self.resampling else 0,
+                "pointer_monitor_hz": self.pointer_refresh,
+                "pointer_captured": self.pointer_captured,
+                "context_available": time.monotonic() - self.context_seen < 1,
                 "source_hz": round(1 / self.predictor.period, 1) if self.motion_reports > 2 else None,
                 "motion_reports": self.motion_reports, "resampled_reports": self.resampled_reports}
 
@@ -325,6 +407,8 @@ class GestureBridge:
         while True:
             hz = self.effective_rate
             if not self.resampling or self.predictor.last_time is None:
+                if not self.resampling:
+                    self._settle()
                 self.prediction_wake.clear()
                 await self.prediction_wake.wait()
                 deadline = loop.time()
@@ -467,7 +551,8 @@ class GestureBridge:
             raise RuntimeError(f"control socket already exists: {self.control_socket}")
         server = await asyncio.start_unix_server(self.control, path=str(self.control_socket), limit=4096)
         self.control_socket.chmod(0o600)
-        workers = [asyncio.create_task(self.prediction_loop()), asyncio.create_task(self.refresh_loop())]
+        workers = [asyncio.create_task(self.prediction_loop()), asyncio.create_task(self.refresh_loop()),
+                   asyncio.create_task(self.pointer_context_loop())]
         grabbed = False
         try:
             self.mouse_dev.grab()

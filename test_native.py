@@ -32,6 +32,12 @@ async def check(root):
         await unclassified(source.device.path)
         device = evdev.InputDevice(source.device.path)
         g = b.GestureBridge(e.BTN_FORWARD, device, 1, "off", str(root / "control.sock"))
+        # This fixture tests uinput timing; compositor capture is tested separately.
+        async def desktop_context():
+            while True:
+                g.set_pointer_context((240, False))
+                await asyncio.sleep(.2)
+        g.pointer_context_loop = desktop_context
         await unclassified(g.vmouse.device.path)
         observer = evdev.InputDevice(g.vmouse.device.path)
         fcntl.ioctl(observer.fd, 0x400445a0, struct.pack("i", time.CLOCK_MONOTONIC))
