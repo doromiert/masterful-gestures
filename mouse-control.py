@@ -17,6 +17,7 @@ class Comparison(Adw.Application):
         self.enabled = False
         self.pending = False
         self.failed = False
+        self.queued_command = None
 
     def do_activate(self):
         if self.window is None:
@@ -54,10 +55,14 @@ class Comparison(Adw.Application):
 
     def request(self, command):
         if self.pending:
+            if command != "status":
+                self.queued_command = command
+                self.status.set_label("Turning on…" if command == "on" else "Turning off…")
+                self.button.set_sensitive(False)
             return
         self.pending = True
-        self.button.set_sensitive(False)
         if command != "status":
+            self.button.set_sensitive(False)
             self.status.set_label("Turning on…" if command == "on" else "Turning off…")
 
         def worker():
@@ -78,6 +83,10 @@ class Comparison(Adw.Application):
 
     def result(self, response, error):
         self.pending = False
+        if self.queued_command:
+            command, self.queued_command = self.queued_command, None
+            self.request(command)
+            return GLib.SOURCE_REMOVE
         self.failed = error is not None
         self.button.remove_css_class("suggested-action")
         if error:

@@ -226,7 +226,14 @@ class ControlTests(unittest.IsolatedAsyncioTestCase):
         def available(deliver, stopped):
             deliver((240, False))
             stopped.wait()
-        with patch.object(b, "watch_pointer_context", side_effect=[OSError("bus not started"), available]) as worker:
+        attempts = 0
+        def watch(deliver, stopped):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise OSError("bus not started")
+            available(deliver, stopped)
+        with patch.object(b, "watch_pointer_context", side_effect=watch) as worker:
             task = asyncio.create_task(g.pointer_context_loop())
             try:
                 async with asyncio.timeout(2):
