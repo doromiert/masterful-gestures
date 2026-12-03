@@ -124,6 +124,24 @@ class PredictionTests(unittest.TestCase):
 
 
 class ControlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_auto_refresh_changes_do_not_block_motion(self):
+        g = bridge("auto")
+        def delayed_refresh():
+            import time
+            time.sleep(.025)
+            return 239.99
+        with patch.object(b, "display_refresh_rate", side_effect=delayed_refresh):
+            task = asyncio.create_task(g.update_refresh())
+            await asyncio.sleep(.002)
+            self.assertFalse(task.done())
+            g.packet([event(e.EV_REL, e.REL_X, 12)], 1)
+            self.assertIn((e.EV_REL, e.REL_X, 12), g.vmouse.events)
+            await task
+        self.assertEqual(239.99, g.effective_rate)
+        with patch.object(b, "display_refresh_rate", return_value=144):
+            await g.update_refresh()
+        self.assertEqual(144, g.effective_rate)
+
     async def test_control_responds_without_blocking_and_persists_privately(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, XDG_CONFIG_HOME=td):
             g = bridge()
