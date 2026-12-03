@@ -5,9 +5,17 @@ gesture-bridge: hold a mouse button + move → 3-finger touchpad swipe.
 
 import argparse
 import asyncio
+import contextlib
+import fcntl
+import json
 import logging
+import math
+import os
 import signal
+import struct
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 import evdev
@@ -17,6 +25,136 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 log = logging.getLogger("gesture-bridge")
 
 LOCK_THRESHOLD = 8
+CONTROL_SOCKET = "/run/masterful-gestures/control.sock"
+
+
+def prediction_rate(value):
+    if value in ("auto", "off"):
+        return value
+    number = float(value)
+    if not math.isfinite(number) or not 24 <= number <= 2000:
+        raise ValueError("rate must be auto, off, or 24–2000 Hz")
+    return number
+
+
+class MotionPredictor:
+    """Forward samples immediately; keep speculative displacement bounded and repay it."""
+
+    def __init__(self):
+        self.actual = [0, 0]
+        self.emitted = [0, 0]
+        self.velocity = [0.0, 0.0]
+        self.previous_velocity = None
+        self.last_time = None
+        self.period = 0.008
+        self.stable = False
+
+    def _emit(self, target):
+        rounded = [round(x) for x in target]
+        delta = tuple(rounded[i] - self.emitted[i] for i in range(2))
+        self.emitted = rounded
+        return delta
+
+    def sample(self, dx, dy, timestamp):
+        self.actual[0] += dx
+        self.actual[1] += dy
+        dt = timestamp - self.last_time if self.last_time is not None else 0
+        self.stable = False
+        if 0.0005 <= dt <= 0.030:
+            self.period = 0.8 * self.period + 0.2 * dt
+            velocity = [dx / dt, dy / dt]
+            if self.previous_velocity is not None:
+                old_speed = math.hypot(*self.previous_velocity)
+                speed = math.hypot(*velocity)
+                dot = sum(a * b for a, b in zip(velocity, self.previous_velocity))
+                self.stable = old_speed > 0 and 0.5 * old_speed <= speed <= 2 * old_speed and dot >= 0.75 * speed * old_speed
+            self.velocity = velocity
+            self.previous_velocity = velocity
+        else:
+            self.velocity = [0.0, 0.0]
+            self.previous_velocity = None
+        self.last_time = timestamp
+        return self._emit(self.actual)
+
+    def tick(self, timestamp):
+        if self.last_time is None or not self.stable:
+            return (0, 0)
+        age = timestamp - self.last_time
+        if age >= 1.25 * self.period:
+            self.stable = False
+            self.previous_velocity = None
+            return self._emit(self.actual)
+        if age < 0:
+            return (0, 0)
+        horizon = min(age, 0.5 * self.period)
+        return self._emit([self.actual[i] + self.velocity[i] * horizon for i in range(2)])
+
+    def settle(self):
+        delta = self._emit(self.actual)
+        self.stable = False
+        self.previous_velocity = None
+        self.last_time = None
+        return delta
+
+
+def display_refresh_rate():
+    # Display metadata only; never run D-Bus I/O in the input event loop.
+    from gi.repository import Gio
+    connection = Gio.DBusConnection.new_for_address_sync(
+        f"unix:path=/run/user/{os.getuid()}/bus",
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+        None, None,
+    )
+    try:
+        state = connection.call_sync(
+            "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+            "org.gnome.Mutter.DisplayConfig", "GetCurrentState", None, None,
+            Gio.DBusCallFlags.NONE, 500, None,
+        ).unpack()
+        rates = [mode[3] for monitor in state[1] for mode in monitor[1] if mode[6].get("is-current", False)]
+        return max(rates, default=0.0)
+    finally:
+        connection.close_sync(None)
+
+
+def settings_path():
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".private/Config"))) / "masterful-gestures/prediction.json"
+
+
+def save_rate(rate):
+    path = settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temporary = tempfile.mkstemp(prefix=".prediction-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump({"rate": rate}, stream)
+            stream.write("\n")
+        os.replace(temporary, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
+async def input_events(device):
+    # python-evdev 1.9.3's async iterator leaves a future behind on cancellation.
+    loop = asyncio.get_running_loop()
+    while True:
+        ready = loop.create_future()
+
+        def readable():
+            if not ready.done():
+                ready.set_result(None)
+
+        loop.add_reader(device.fd, readable)
+        try:
+            await ready
+        finally:
+            loop.remove_reader(device.fd)
+        try:
+            for event in device.read():
+                yield event
+        except BlockingIOError:
+            continue
 
 TOUCH_SLOTS = [
     (2048 - 80, 1536),
@@ -77,7 +215,7 @@ def make_touchpad():
 
 
 class GestureBridge:
-    def __init__(self, trigger_keycode, mouse_dev, sensitivity):
+    def __init__(self, trigger_keycode, mouse_dev, sensitivity, rate="off", control_socket=CONTROL_SOCKET):
         self.trigger = trigger_keycode
         self.mouse_dev = mouse_dev
         self.sensitivity = sensitivity
@@ -87,11 +225,150 @@ class GestureBridge:
         self.axis = None
         self.accum_x = 0.0
         self.accum_y = 0.0
+        self.rate = rate
+        self.refresh = 0.0
+        self.predictor = MotionPredictor()
+        self.control_socket = Path(control_socket)
+        self.buttons = set()
+        self.dropped = False
+        self.motion_reports = 0
+        self.predicted_reports = 0
 
         self.vmouse = make_passthrough(mouse_dev)
         log.info(f"passthrough mouse: {self.vmouse.device.path}")
         self.vpad = make_touchpad()
         log.info(f"virtual touchpad: {self.vpad.device.path}")
+
+    def _motion(self, delta):
+        dx, dy = delta
+        if not (dx or dy):
+            return False
+        if dx:
+            self.vmouse.write(e.EV_REL, e.REL_X, dx)
+        if dy:
+            self.vmouse.write(e.EV_REL, e.REL_Y, dy)
+        self.vmouse.syn()
+        return True
+
+    def _settle(self):
+        self._motion(self.predictor.settle())
+
+    @property
+    def effective_rate(self):
+        return self.refresh if self.rate == "auto" else 0.0 if self.rate == "off" else float(self.rate)
+
+    def status(self):
+        return {"mode": self.rate, "effective_hz": self.effective_rate,
+                "source_hz": round(1 / self.predictor.period, 1) if self.motion_reports > 2 else None,
+                "motion_reports": self.motion_reports, "predicted_reports": self.predicted_reports}
+
+    async def control(self, reader, writer):
+        try:
+            line = await asyncio.wait_for(reader.readline(), 1)
+            request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError("control request must be an object")
+            command = request["command"]
+            if command not in ("on", "off", "status"):
+                raise ValueError("unknown control command")
+            if command != "status":
+                rate = "off" if command == "off" else prediction_rate(request.get("rate", "auto"))
+                self._settle()
+                self.rate = rate
+                if rate == "auto":
+                    await self.update_refresh()
+                await asyncio.to_thread(save_rate, rate)
+            response = self.status()
+        except (ValueError, TypeError, KeyError, OSError, asyncio.TimeoutError) as error:
+            response = {"error": str(error)}
+        try:
+            writer.write((json.dumps(response) + "\n").encode())
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def update_refresh(self):
+        try:
+            refresh = await asyncio.to_thread(display_refresh_rate)
+            if 24 <= refresh <= 2000:
+                self.refresh = refresh
+        except Exception as error:
+            log.debug("display refresh unavailable: %s", error)
+
+    async def refresh_loop(self):
+        while True:
+            if self.rate == "auto":
+                await self.update_refresh()
+            await asyncio.sleep(2)
+
+    async def prediction_loop(self):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time()
+        while True:
+            hz = self.effective_rate
+            interval = 1 / hz if hz else 0.010
+            deadline = max(deadline + interval, loop.time())
+            await asyncio.sleep(max(0, deadline - loop.time()))
+            if hz and not self.holding:
+                if self._motion(self.predictor.tick(loop.time())):
+                    self.predicted_reports += 1
+
+    def packet(self, events, timestamp):
+        dx = dy = 0
+        saw_motion = False
+        output = False
+        for ev in events:
+            if ev.type == e.EV_KEY and ev.code == self.trigger:
+                self._settle()
+                if ev.value == 1 and not self.holding:
+                    self.holding = True
+                    self._reset_gesture()
+                    self._touches_down()
+                elif ev.value == 0 and self.holding:
+                    self.holding = False
+                    self._touches_up()
+                continue
+            if ev.type == e.EV_REL and ev.code in (e.REL_X, e.REL_Y):
+                dx += ev.value if ev.code == e.REL_X else 0
+                dy += ev.value if ev.code == e.REL_Y else 0
+                saw_motion = True
+                continue
+            # Preserve the original gesture-mode handling of scroll axes.
+            if ev.type == e.EV_REL and self.holding:
+                continue
+            if ev.type == e.EV_KEY:
+                if ev.value:
+                    self.buttons.add(ev.code)
+                else:
+                    self.buttons.discard(ev.code)
+            self.vmouse.write(ev.type, ev.code, ev.value)
+            output = True
+        if saw_motion:
+            if self.holding:
+                self._handle_movement(dx, dy)
+            else:
+                self.motion_reports += 1
+                delta = self.predictor.sample(dx, dy, timestamp)
+                for code, value in zip((e.REL_X, e.REL_Y), delta):
+                    if value:
+                        self.vmouse.write(e.EV_REL, code, value)
+                        output = True
+        if output:
+            self.vmouse.syn()
+
+    def resync(self):
+        self._settle()
+        active = set(self.mouse_dev.active_keys()) - {self.trigger}
+        for code in self.buttons - active:
+            self.vmouse.write(e.EV_KEY, code, 0)
+        for code in active - self.buttons:
+            self.vmouse.write(e.EV_KEY, code, 1)
+        self.buttons = active
+        self.vmouse.syn()
+        if self.holding:
+            self.holding = False
+            self._touches_up()
 
     def _reset_gesture(self):
         self.axis = None
@@ -145,36 +422,78 @@ class GestureBridge:
 
     async def run(self):
         log.info(f"grabbing: {self.mouse_dev.name} ({self.mouse_dev.path})")
-        self.mouse_dev.grab()
+        # EVIOCSCLOCKID is per reader; use kernel timestamps on the asyncio clock.
+        fcntl.ioctl(self.mouse_dev.fd, 0x400445a0, struct.pack("i", time.CLOCK_MONOTONIC))
+        self.control_socket.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.control_socket.exists():
+            raise RuntimeError(f"control socket already exists: {self.control_socket}")
+        server = await asyncio.start_unix_server(self.control, path=str(self.control_socket), limit=4096)
+        self.control_socket.chmod(0o600)
+        workers = [asyncio.create_task(self.prediction_loop()), asyncio.create_task(self.refresh_loop())]
+        grabbed = False
         try:
-            async for ev in self.mouse_dev.async_read_loop():
-                if ev.type == e.EV_SYN:
-                    self.vmouse.syn()
+            self.mouse_dev.grab()
+            grabbed = True
+            self.resync()
+            packet = []
+            async for ev in input_events(self.mouse_dev):
+                if ev.type == e.EV_SYN and ev.code == e.SYN_DROPPED:
+                    packet.clear()
+                    self.dropped = True
                     continue
-
-                if ev.type == e.EV_KEY and ev.code == self.trigger:
-                    if ev.value == 1 and not self.holding:
-                        self.holding = True
-                        self._reset_gesture()
-                        self._touches_down()
-                    elif ev.value == 0 and self.holding:
-                        self.holding = False
-                        self._touches_up()
+                if ev.type == e.EV_SYN and ev.code == e.SYN_REPORT:
+                    if self.dropped:
+                        self.resync()
+                        self.dropped = False
+                    else:
+                        self.packet(packet, ev.timestamp())
+                    packet.clear()
                     continue
-
-                if ev.type == e.EV_REL and self.holding:
-                    dx = ev.value if ev.code == e.REL_X else 0
-                    dy = ev.value if ev.code == e.REL_Y else 0
-                    if dx or dy:
-                        self._handle_movement(dx, dy)
+                if self.dropped:
                     continue
-
-                self.vmouse.write(ev.type, ev.code, ev.value)
-
+                packet.append(ev)
+                if len(packet) > 1024:
+                    raise RuntimeError("input packet exceeded event limit")
         finally:
-            self.mouse_dev.ungrab()
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            server.close()
+            await server.wait_closed()
+            self.control_socket.unlink(missing_ok=True)
+            self._settle()
+            if self.holding:
+                self._touches_up()
+            for code in self.buttons:
+                self.vmouse.write(e.EV_KEY, code, 0)
+            self.vmouse.syn()
+            if grabbed:
+                self.mouse_dev.ungrab()
             self.vmouse.close()
             self.vpad.close()
+
+
+async def control_client(command, rate, socket):
+    reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(socket), 1)
+    try:
+        writer.write((json.dumps({"command": command, "rate": rate}) + "\n").encode())
+        await writer.drain()
+        response = json.loads(await asyncio.wait_for(reader.readline(), 3))
+        if "error" in response:
+            raise RuntimeError(response["error"])
+        print(json.dumps(response, indent=2))
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def run_bridge(bridge):
+    task = asyncio.create_task(bridge.run())
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, task.cancel)
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
 
 
 def main():
@@ -183,7 +502,20 @@ def main():
     parser.add_argument("--mouse", default=None)
     parser.add_argument("--sensitivity", type=float, default=1.0)
     parser.add_argument("--list-devices", action="store_true")
+    parser.add_argument("--prediction-hz", type=prediction_rate, default=None,
+                        help="Prediction rate: auto follows highest active display refresh, off disables it")
+    parser.add_argument("--control", choices=("on", "off", "status"))
+    parser.add_argument("--control-socket", default=CONTROL_SOCKET)
     args = parser.parse_args()
+
+    if args.control:
+        if args.control != "status":
+            print("Applying mouse prediction…", flush=True)
+        try:
+            asyncio.run(control_client(args.control, args.prediction_hz or "auto", args.control_socket))
+        except (OSError, ValueError, RuntimeError, asyncio.TimeoutError) as error:
+            parser.exit(1, f"mouse-predict: {error}\n")
+        return
 
     if args.list_devices:
         for path in sorted(Path("/dev/input").glob("event*")):
@@ -208,15 +540,19 @@ def main():
         log.error(f"unknown button: {args.trigger}")
         sys.exit(1)
 
-    bridge = GestureBridge(trigger_keycode, mouse_dev, args.sensitivity)
-
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, loop.stop)
+    # Prediction is opt-in. Runtime choices persist separately from package defaults.
+    rate = args.prediction_hz or "off"
+    try:
+        if args.prediction_hz is None:
+            rate = prediction_rate(json.loads(settings_path().read_text())["rate"])
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        log.warning("ignoring invalid prediction preference: %s", error)
+    bridge = GestureBridge(trigger_keycode, mouse_dev, args.sensitivity, rate, args.control_socket)
 
     log.info(f"ready — hold {args.trigger} + move to swipe")
-    loop.run_until_complete(bridge.run())
+    asyncio.run(run_bridge(bridge))
 
 
 if __name__ == "__main__":

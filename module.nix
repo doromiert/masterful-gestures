@@ -3,13 +3,7 @@ self:
 let
   cfg = config.services.masterfulGestures;
 
-  pythonEnv = pkgs.python3.withPackages (ps: [ ps.evdev ]);
-
-  gestureBridgeBin = pkgs.writeShellApplication {
-    name = "gesture-bridge";
-    runtimeInputs = [ pythonEnv ];
-    text = ''exec python3 ${./gesture-bridge.py} "$@"'';
-  };
+  gestureBridgeBin = pkgs.callPackage ./package.nix { };
 in
 {
   options.services.masterfulGestures = {
@@ -40,6 +34,7 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    environment.systemPackages = [ gestureBridgeBin ];
     boot.kernelModules = [ "uinput" ];
 
     services.udev.extraRules = ''
@@ -63,6 +58,8 @@ in
         Restart = "on-failure";
         RestartSec = "2s";
         SupplementaryGroups = "input";
+        RuntimeDirectory = "masterful-gestures";
+        RuntimeDirectoryMode = "0700";
       };
     };
   };
